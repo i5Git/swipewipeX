@@ -8,8 +8,6 @@ private enum Palette {
     static let purple = Color(red: 0.66, green: 0.43, blue: 0.91)
     static let mint = Color(red: 0.50, green: 0.93, blue: 0.67)
     static let yellow = Color(red: 0.96, green: 0.80, blue: 0.36)
-    static let orange = Color(red: 0.96, green: 0.53, blue: 0.28)
-    static let blue = Color(red: 0.32, green: 0.57, blue: 0.93)
     static let teal = Color(red: 0.17, green: 0.77, blue: 0.68)
 }
 
@@ -42,11 +40,15 @@ struct RootView: View {
             }
         }
         .fullScreenCover(item: Binding(get: { library.activeMonth }, set: { if $0 == nil { library.finishSessionWithoutDeletion() } })) { month in
-            SwipeFlowView(month: month)
-                .environmentObject(library)
-        }
-        .fullScreenCover(item: Binding(get: { library.lastResult }, set: { if $0 == nil { library.dismissResult() } })) { result in
-            ResultView(result: result) { library.dismissResult() }
+            Group {
+                if let result = library.lastResult {
+                    ResultView(result: result) { library.dismissResult() }
+                } else {
+                    SwipeFlowView(month: month)
+                }
+            }
+            .animation(.easeInOut(duration: 0.24), value: library.lastResult?.id)
+            .environmentObject(library)
         }
         .alert("Photo Library", isPresented: Binding(get: { library.activeMonth == nil && library.alertMessage != nil }, set: { if !$0 { library.alertMessage = nil } })) {
             Button("OK", role: .cancel) { library.clearAlert() }
@@ -661,30 +663,39 @@ struct ResultView: View {
     let result: CleanupResult
     let returnHome: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var appeared = false
+
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 10) {
-                Spacer()
-                Text("success.").font(.system(size: 44, weight: .black, design: .rounded)).foregroundStyle(.white)
-                Text("\(result.monthTitle)").font(.headline).foregroundStyle(.white.opacity(0.75))
-                Spacer()
-            }.frame(maxWidth: .infinity).frame(height: 220).background(Palette.orange)
-            VStack(alignment: .leading, spacing: 22) {
+        ScrollView {
+            VStack(spacing: 18) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 76)).foregroundStyle(Palette.mint)
+                    .scaleEffect(appeared || reduced ? 1 : 0.55)
+                    .padding(.top, 44)
+                Text(result.monthTitle).font(.headline).foregroundStyle(Palette.peach)
                 Text("\(result.count) \(result.count == 1 ? "photo" : "photos") deleted")
-                    .font(.title3.weight(.semibold))
-                Text("\(PhotoLibraryStore.byteString(result.bytes)) saved this round")
-                    .font(.title3.weight(.semibold))
-                Divider().overlay(.black.opacity(0.12))
-                Text("\(library.deletedCount) photos deleted all time")
-                Text("\(PhotoLibraryStore.byteString(library.savedBytes)) saved all time")
-                    .foregroundStyle(.black.opacity(0.75))
-                Spacer(minLength: 0)
-                Button(action: returnHome) {
-                    Text("Return Home").font(.system(size: 19, weight: .black, design: .rounded)).foregroundStyle(.black)
-                        .frame(maxWidth: .infinity).padding(.vertical, 17).background(Palette.mint, in: Capsule())
-                }
-            }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(Palette.peach)
-        }.ignoresSafeArea().preferredColorScheme(.light)
+                    .font(.system(.largeTitle, design: .rounded).bold())
+                Text("You can recover these photos from Recently Deleted in Photos.")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    StatTile(value: PhotoLibraryStore.byteString(result.bytes), label: "This session", color: Palette.mint)
+                    StatTile(value: PhotoLibraryStore.byteString(library.savedBytes), label: "All sessions", color: Palette.peach)
+                }.padding(.top, 12)
+                Text("\(library.deletedCount) photos deleted in total").font(.subheadline).foregroundStyle(.secondary)
+            }.multilineTextAlignment(.center).padding(22)
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button(action: returnHome) {
+                Text("Return Home").font(.headline).foregroundStyle(.black)
+                    .frame(maxWidth: .infinity).padding(.vertical, 17).background(Palette.mint, in: Capsule())
+            }.buttonStyle(PressStyle()).padding(20)
+        }
+        .background(Palette.background.ignoresSafeArea())
+        .onAppear {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.64)) { appeared = true }
+        }
     }
 }
 

@@ -87,7 +87,6 @@ final class PhotoLibraryStore: ObservableObject {
     @Published private(set) var onThisDayAssets: [PHAsset] = []
     private var assetsByID: [String: PHAsset] = [:]
     private var reviewedCounts: [String: Int] = [:]
-    private var reloadPending = false
     private let saveQueue = DispatchQueue(label: "app.swipewipe.decisions", qos: .utility)
 
     var bookmarkedAssets: [PHAsset] {
@@ -113,7 +112,7 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     func loadLibrary() {
-        guard !isLoading else { reloadPending = true; return }
+        guard !isLoading else { return }
         isLoading = true
         let snapshot = decisions
         Task {
@@ -121,11 +120,6 @@ final class PhotoLibraryStore: ObservableObject {
                 Self.indexLibrary(decisions: snapshot)
             }.value
             isLoading = false
-            if reloadPending {
-                reloadPending = false
-                loadLibrary()
-                return
-            }
             guard authorizationStatus == .authorized || authorizationStatus == .limited else { return }
             apply(index)
         }
@@ -327,6 +321,7 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     func confirmDeletion() {
+        guard !isDeleting, lastResult == nil, currentSwipeAsset == nil else { return }
         let assetsToDelete = currentDeletionAssets
         guard !assetsToDelete.isEmpty else {
             DiagnosticLog.shared.record("deletion.confirm.empty", details: [
@@ -377,7 +372,6 @@ final class PhotoLibraryStore: ObservableObject {
                     }
                     self.persistDecisions()
                     self.lastResult = CleanupResult(count: ids.count, bytes: bytes, monthTitle: self.activeMonth?.title ?? "your library")
-                    self.activeMonth = nil
                     self.swipeAssets = []
                     self.swipeQueue = []
                     self.loadLibrary()
@@ -409,6 +403,7 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     func dismissResult() {
+        activeMonth = nil
         lastResult = nil
     }
 

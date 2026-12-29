@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -29,3 +29,9 @@ jobs:
           name: Swipewipe-iOS-unsigned
           path: SwipewipeCleanup.ipa
           if-no-files-found: error
+      - name: Exercise review and undo on iPhone simulator
+        run: bash scripts/simulator-smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Simulator-preview
+          path: deck.png
