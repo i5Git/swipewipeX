@@ -1,5 +1,6 @@
 import Photos
 import SwiftUI
+import UIKit
 
 private enum Palette {
     static let background = Color(red: 0.035, green: 0.035, blue: 0.04)
@@ -14,6 +15,7 @@ private enum Palette {
 
 struct RootView: View {
     @EnvironmentObject private var library: PhotoLibraryStore
+    @Environment(\.scenePhase) private var phase
     @State private var selectedTab = 0
 
     var body: some View {
@@ -34,6 +36,11 @@ struct RootView: View {
             }
         }
         .background(Palette.background.ignoresSafeArea())
+        .onChange(of: phase) { newPhase in
+            if newPhase == .active && library.activeMonth == nil {
+                library.refreshAuthorizationAndLibrary()
+            }
+        }
         .fullScreenCover(item: Binding(get: { library.activeMonth }, set: { if $0 == nil { library.finishSessionWithoutDeletion() } })) { month in
             SwipeFlowView(month: month)
                 .environmentObject(library)
@@ -41,7 +48,7 @@ struct RootView: View {
         .fullScreenCover(item: Binding(get: { library.lastResult }, set: { if $0 == nil { library.dismissResult() } })) { result in
             ResultView(result: result) { library.dismissResult() }
         }
-        .alert("Photo Library", isPresented: Binding(get: { library.alertMessage != nil }, set: { if !$0 { library.alertMessage = nil } })) {
+        .alert("Photo Library", isPresented: Binding(get: { library.activeMonth == nil && library.alertMessage != nil }, set: { if !$0 { library.alertMessage = nil } })) {
             Button("OK", role: .cancel) { library.clearAlert() }
         } message: { Text(library.alertMessage ?? "") }
     }
@@ -56,8 +63,12 @@ struct PermissionView: View {
             Text("Let’s clean up your camera roll.").font(.system(size: 28, weight: .bold, design: .rounded)).multilineTextAlignment(.center)
             Text(denied ? "Swipewipe needs Photos access to show your pictures and remove the ones you choose." : "Your photos stay in your library. Swipe left to queue a photo for deletion, or right to keep it.")
                 .font(.body).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-            Button(action: action) {
-                Text(denied ? "Check Access" : "Allow Photo Access")
+            Button {
+                if denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                } else { action() }
+            } label: {
+                Text(denied ? "Open Settings" : "Allow Photo Access")
                     .font(.headline).foregroundStyle(.black).padding(.vertical, 16).frame(maxWidth: .infinity)
                     .background(Palette.mint, in: Capsule())
             }
@@ -66,147 +77,163 @@ struct PermissionView: View {
     }
 }
 
+private struct PressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduced ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .animation(.spring(response: 0.24, dampingFraction: 0.76), value: configuration.isPressed)
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject private var library: PhotoLibraryStore
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var showDiagnostics = false
+    @State private var unfinishedOnly = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    HStack(alignment: .firstTextBaseline) {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    HStack {
                         Text("swipewipe").font(.system(size: 34, weight: .black, design: .rounded)).tracking(-1.5)
                         Spacer()
                         Button { showDiagnostics = true } label: {
-                            Label("Logs", systemImage: "ladybug")
-                                .font(.caption.weight(.bold)).foregroundStyle(.white)
-                        }
-                        NavigationLink { StatsView() } label: {
-                            Image(systemName: "chart.line.uptrend.xyaxis").font(.system(size: 22, weight: .semibold)).foregroundStyle(.white)
+                            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                                .background(.white.opacity(0.08), in: Circle())
+                        }.accessibilityLabel("Diagnostic logs")
+                    }
+                    quickStart
+                    HStack {
+                        Text("By month").font(.title2.bold())
+                        Spacer()
+                        Button {
+                            withAnimation(reduced ? nil : .easeInOut(duration: 0.24)) { unfinishedOnly.toggle() }
+                        } label: {
+                            Label(unfinishedOnly ? "Unfinished" : "All months",
+                                  systemImage: unfinishedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                                .font(.subheadline.bold()).frame(minHeight: 44)
                         }
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Your camera roll,\nback under control.")
-                            .font(.system(size: 31, weight: .bold, design: .rounded)).tracking(-0.8)
-                        Text("Pick a month and make a little room.")
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.62))
-                    }
-                    Button { library.beginRandomForty() } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "shuffle").font(.title3.weight(.black))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Random 40").font(.subheadline.weight(.bold))
-                                Text("\(min(40, library.allAssets.count)) random photos").font(.caption).opacity(0.8)
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.right").font(.system(size: 15, weight: .bold))
-                        }
-                        .foregroundStyle(.black).padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Palette.purple, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(library.allAssets.isEmpty || library.isLoading)
-                    .opacity(library.allAssets.isEmpty || library.isLoading ? 0.45 : 1)
-                    if library.isLoading {
-                        ProgressView("Finding photos…").tint(Palette.peach).padding(.vertical, 36)
+                    if library.isLoading && library.months.isEmpty {
+                        ProgressView("Finding photos…").frame(maxWidth: .infinity).padding(.top, 40)
                     } else if library.months.isEmpty {
                         EmptyLibraryCard()
+                    } else if unfinishedOnly && library.completedMonthIDs.count == library.months.count {
+                        EmptyMessageView(title: "All caught up", icon: "checkmark.circle.fill", message: "Choose All months to review a month again.")
                     } else {
-                        VStack(spacing: 12) {
-                            ForEach(Array(library.months.enumerated()), id: \.element.id) { index, month in
-                                MonthCard(month: month, color: monthColor(index), progress: library.progress(for: month)) {
-                                    library.begin(month)
-                                }
+                        ForEach(library.months.filter { !unfinishedOnly || !library.completedMonthIDs.contains($0.id) }) { month in
+                            MonthCard(month: month, done: library.progress(for: month).done,
+                                      complete: library.completedMonthIDs.contains(month.id)) {
+                                library.begin(month)
                             }
+                            .transition(reduced ? .opacity : .opacity.combined(with: .scale(scale: 0.95)))
                         }
                     }
-                    HStack(spacing: 12) {
-                        SmallFeatureCard(title: "On this day", value: "\(library.onThisDayAssets.count) photos", color: Palette.orange, icon: "sun.max.fill")
-                        SmallFeatureCard(title: "Bookmarks", value: "\(library.bookmarkedIDs.count) saved", color: Palette.teal, icon: "bookmark.fill")
-                    }
                 }
-                .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 28)
+                .buttonStyle(PressStyle())
+                .padding(18).frame(maxWidth: 720).frame(maxWidth: .infinity)
+                .disabled(library.isLoading)
             }
             .background(Palette.background)
             .toolbar(.hidden, for: .navigationBar)
-            .refreshable { library.loadLibrary() }
+            .refreshable {
+                library.loadLibrary()
+                while library.isLoading && !Task.isCancelled { try? await Task.sleep(nanoseconds: 80_000_000) }
+            }
             .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
         }
     }
 
-    private func monthColor(_ index: Int) -> Color {
-        [Palette.peach, Palette.blue, Palette.yellow, Palette.orange, Palette.purple, Palette.mint, Palette.teal][index % 7]
+    private var quickStart: some View {
+        Button { library.beginRandomForty() } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("QUICK CLEAN", systemImage: "shuffle").font(.caption.bold()).tracking(1)
+                    Text("Random \(min(40, library.allAssets.count))")
+                        .font(.system(size: 31, weight: .black, design: .rounded)).minimumScaleFactor(0.65).lineLimit(1)
+                    Label("Start swiping", systemImage: "arrow.right.circle.fill").font(.subheadline.bold())
+                }
+                Spacer()
+                ZStack {
+                    ForEach(0..<3, id: \.self) { i in
+                        if library.allAssets.count > i {
+                            let index = (library.allAssets.count - 1) * (i + 1) / 3
+                            AssetThumbnail(asset: library.allAssets[index], cornerRadius: 10)
+                                .frame(width: 68, height: 91)
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white, lineWidth: 3))
+                                .shadow(color: .black.opacity(0.22), radius: 6, y: 5)
+                                .rotationEffect(.degrees(Double(i - 1) * 13))
+                                .offset(x: CGFloat(i - 1) * 14)
+                        }
+                    }
+                }.frame(width: 102, height: 112).accessibilityHidden(true)
+            }
+            .foregroundStyle(.black).padding(20)
+            .background(LinearGradient(colors: [Palette.peach, Color(red: 0.84, green: 0.72, blue: 1)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        }.disabled(library.allAssets.isEmpty)
     }
 }
 
-struct MonthCard: View {
-    @EnvironmentObject private var library: PhotoLibraryStore
+private struct MonthCard: View {
     let month: PhotoMonth
-    let color: Color
-    let progress: (done: Int, total: Int)
+    let done: Int
+    let complete: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(month.date.formatted(.dateTime.month(.abbreviated).year()).uppercased())
-                        .font(.system(size: 21, weight: .black, design: .rounded)).tracking(0.3)
-                    Text("\(month.assets.count) photos")
-                        .font(.subheadline.weight(.medium)).opacity(0.75)
+                if let cover = month.assets.last {
+                    AssetThumbnail(asset: cover, cornerRadius: 14).frame(width: 64, height: 68).accessibilityHidden(true)
                 }
-                Spacer()
-                if library.completedMonthIDs.contains(month.id) {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 25)).foregroundStyle(Palette.mint)
-                } else {
-                    ProgressRing(progress: progress.total == 0 ? 0 : Double(progress.done) / Double(progress.total))
-                        .frame(width: 33, height: 33)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(month.title).font(.system(.headline, design: .rounded).bold())
+                    Text(subtitle).font(.subheadline.monospacedDigit()).foregroundStyle(complete ? Palette.mint : .white.opacity(0.62))
                 }
-                Image(systemName: "arrow.right").font(.system(size: 15, weight: .bold))
+                Spacer(minLength: 0)
+                ZStack {
+                    Circle().stroke(.white.opacity(0.1), lineWidth: 3)
+                    Circle().trim(from: 0, to: CGFloat(done) / CGFloat(max(1, month.assets.count)))
+                        .stroke(complete ? Palette.mint : Palette.peach, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: complete ? "checkmark" : "arrow.right").font(.caption.bold())
+                }.frame(width: 32, height: 32).padding(.trailing, 8)
             }
-            .foregroundStyle(.black)
-            .padding(.horizontal, 18).padding(.vertical, 15)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(color, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .environmentObject(library)
-    }
-}
-
-struct ProgressRing: View {
-    let progress: Double
-    var body: some View {
-        ZStack {
-            Circle().stroke(.black.opacity(0.15), lineWidth: 4)
-            Circle().trim(from: 0, to: progress).stroke(.black, style: StrokeStyle(lineWidth: 4, lineCap: .round)).rotationEffect(.degrees(-90))
+            .foregroundStyle(.white).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
     }
-}
 
-struct SmallFeatureCard: View {
-    let title: String
-    let value: String
-    let color: Color
-    let icon: String
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon).font(.title3.weight(.bold))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.subheadline.weight(.bold))
-                Text(value).font(.caption).opacity(0.8)
-            }
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(.black).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(color, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    private var subtitle: String {
+        if complete { return "Complete · Review again" }
+        if done == month.assets.count { return "Review selections" }
+        return done == 0 ? "\(month.assets.count) photos" : "\(done) of \(month.assets.count) reviewed"
     }
 }
 
 struct SwipeFlowView: View {
     @EnvironmentObject private var library: PhotoLibraryStore
     let month: PhotoMonth
-    @State private var dragOffset: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var drag: CGFloat = 0
+    @GestureState private var tracking = false
+    @State private var departing = false
+    @State private var ready = Set<String>()
+    @State private var width: CGFloat = 360
+    @State private var impact = UIImpactFeedbackGenerator(style: .light)
+
+    private var threshold: CGFloat { min(130, width * 0.27) }
+    private var strength: CGFloat { min(1, abs(drag) / threshold) }
+    private var visible: [PHAsset] { Array(library.swipeAssets.dropFirst(library.swipeIndex).prefix(2)) }
+    private var loaded: Bool {
+        guard let asset = library.currentSwipeAsset else { return false }
+        return ready.contains(asset.localIdentifier)
+    }
     @State private var showPhotoInfo = false
     @State private var showDeleteConfirmation = false
 
@@ -218,17 +245,22 @@ struct SwipeFlowView: View {
             if isReviewing {
                 ReviewQueueView(month: month, showDeleteConfirmation: $showDeleteConfirmation)
             } else {
-                swipeScreen
+                swipeScreen.transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.22), value: isReviewing)
         .preferredColorScheme(.dark)
+        .allowsHitTesting(!departing && !library.isDeleting)
+        .alert("Photo Library", isPresented: Binding(get: { library.alertMessage != nil }, set: { if !$0 { library.clearAlert() } })) {
+            Button("OK", role: .cancel) { library.clearAlert() }
+        } message: { Text(library.alertMessage ?? "") }
         .sheet(isPresented: $showPhotoInfo) {
             Group {
                 if let asset = library.currentSwipeAsset { PhotoInfoSheet(asset: asset) }
             }
             .presentationDetents([.medium])
         }
-        .confirmationDialog("Delete \(library.currentDeletionAssets.count) photos?", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
+        .confirmationDialog("Delete \(library.swipeQueue.count) photos?", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
             Button("Delete Photos", role: .destructive) { library.confirmDeletion() }
             Button("Go Back", role: .cancel) { }
         } message: {
@@ -246,62 +278,153 @@ struct SwipeFlowView: View {
     }
 
     private var swipeScreen: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button { library.finishSessionWithoutDeletion() } label: { Label("MONTHS", systemImage: "chevron.left").font(.caption.weight(.bold)) }
-                Spacer()
-                Text(month.title.uppercased()).font(.caption.weight(.bold)).lineLimit(1).foregroundStyle(.white.opacity(0.75))
-                Spacer()
-                Button { showPhotoInfo = true } label: { Image(systemName: "info.circle.fill").font(.title3) }
-                Text("\(library.currentMonthProgress.done + 1)/\(library.currentMonthProgress.total)")
-                    .font(.headline.monospacedDigit())
-                Button { library.undoLastDecision() } label: { Image(systemName: "arrow.uturn.backward").font(.title3) }
-                    .disabled(library.currentMonthProgress.done == 0).opacity(library.currentMonthProgress.done == 0 ? 0.3 : 1)
-            }
-            .foregroundStyle(.white).padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 8)
-
-            GeometryReader { proxy in
-                if let asset = library.currentSwipeAsset {
-                    ZStack {
-                        AssetThumbnail(asset: asset, contentMode: .aspectFit, cornerRadius: 8, diagnosticContext: "swipe-card")
-                            .id(asset.localIdentifier)
-                        if dragOffset.width < -30 {
-                            DecisionStamp(title: "DELETE", color: Palette.purple).rotationEffect(.degrees(-10)).offset(x: -40, y: -proxy.size.height * 0.32)
-                        } else if dragOffset.width > 30 {
-                            DecisionStamp(title: "KEEP", color: Palette.mint).rotationEffect(.degrees(8)).offset(x: 40, y: -proxy.size.height * 0.32)
-                        }
+        let progress = library.currentMonthProgress
+        return VStack(spacing: 10) {
+            HStack(spacing: 0) {
+                Button { library.finishSessionWithoutDeletion() } label: {
+                    Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                }.accessibilityLabel("Return to months")
+                VStack(spacing: 2) {
+                    Text(month.title).font(.headline).lineLimit(1)
+                    Text("\(progress.done + 1) of \(progress.total)  ·  \(library.swipeQueue.count) queued")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity)
+                Button { showPhotoInfo = true } label: {
+                    Image(systemName: "info.circle").frame(width: 44, height: 44)
+                }.accessibilityLabel("Photo details")
+                Button {
+                    withAnimation(reduced ? .easeOut(duration: 0.15) : .spring(response: 0.36, dampingFraction: 0.85)) {
+                        library.undoLastDecision()
                     }
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .offset(dragOffset)
-                    .rotationEffect(.degrees(Double(dragOffset.width / 28)))
-                    .gesture(DragGesture(minimumDistance: 12)
-                        .onChanged { dragOffset = $0.translation }
-                        .onEnded { value in
-                            if value.translation.width < -100 { decide(.delete, input: "swipe-left") }
-                            else if value.translation.width > 100 { decide(.keep, input: "swipe-right") }
-                            else { withAnimation(.spring) { dragOffset = .zero } }
-                        })
-                    .animation(.spring(response: 0.28, dampingFraction: 0.78), value: dragOffset)
-                    .accessibilityHint("Swipe right to keep, left to delete")
-                }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+                }.disabled(!library.canUndo).accessibilityLabel("Undo last swipe")
             }
-
-            HStack(alignment: .center) {
-                Button { decide(.delete, input: "button-delete") } label: { Text("DELETE").font(.system(size: 17, weight: .black, design: .rounded)).foregroundStyle(Palette.purple) }
-                Spacer()
-                Button { if let asset = library.currentSwipeAsset { library.toggleBookmark(asset) } } label: {
-                    Image(systemName: library.currentSwipeAsset.map(library.isBookmarked) == true ? "bookmark.fill" : "bookmark")
-                        .font(.system(size: 22, weight: .semibold)).foregroundStyle(Palette.peach)
+            ProgressView(value: Double(progress.done), total: Double(max(1, progress.total)))
+                .tint(Palette.peach).animation(.easeOut(duration: 0.22), value: progress.done)
+                .padding(.horizontal, 8)
+            GeometryReader { proxy in
+                ZStack {
+                    ForEach(visible, id: \.localIdentifier) { asset in
+                        card(asset, front: asset.localIdentifier == library.currentSwipeAsset?.localIdentifier)
+                    }
                 }
-                Spacer()
-                Button { decide(.keep, input: "button-keep") } label: { Text("KEEP").font(.system(size: 17, weight: .black, design: .rounded)).foregroundStyle(Palette.mint) }
-            }
-            .padding(.horizontal, 26).padding(.top, 12).padding(.bottom, 20)
+                .onAppear { width = max(1, proxy.size.width) }
+                .onChange(of: proxy.size.width) { width = max(1, $0) }
+            }.padding(.vertical, 8)
+            controls
+        }
+        .buttonStyle(PressStyle())
+        .padding(.horizontal, 16).padding(.bottom, 12)
+        .foregroundStyle(.white)
+        .onChange(of: tracking) { active in
+            if !active && !departing && drag != 0 { resetDrag() }
         }
     }
 
+    private func card(_ asset: PHAsset, front: Bool) -> some View {
+        let tint = drag < 0 ? Palette.purple : Palette.mint
+        let depth = reduced || front ? 0 : 1 - strength
+        return AssetThumbnail(asset: asset, contentMode: .aspectFit, cornerRadius: 24, diagnosticContext: "swipe-card") {
+            ready.insert(asset.localIdentifier)
+        }
+        .background(Color(white: 0.085), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay {
+            if front && drag != 0 {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(tint, lineWidth: 3).background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 24))
+                    .overlay(alignment: .top) {
+                        DecisionStamp(title: drag < 0 ? "DELETE" : "KEEP", color: tint)
+                            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10)).padding(24)
+                    }.opacity(Double(strength))
+            }
+        }
+        .scaleEffect(1 - 0.055 * depth)
+        .rotationEffect(.degrees(reduced || !front ? 0 : Double(drag / width) * 13))
+        .offset(x: front && !reduced ? drag : 0, y: 10 * depth)
+        .opacity(front ? (departing && reduced ? 0 : 1) : 1 - Double(depth) * 0.5)
+        .zIndex(front ? 1 : 0)
+        .transition(.asymmetric(insertion: .opacity, removal: .identity))
+        .contentShape(Rectangle())
+        .gesture(swipeGesture)
+        .allowsHitTesting(front && loaded)
+        .accessibilityHidden(!front)
+        .accessibilityLabel(asset.creationDate?.formatted(date: .long, time: .shortened) ?? "Photo")
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .updating($tracking) { _, state, _ in state = true }
+            .onChanged { value in
+                guard !departing, loaded else { return }
+                let x = value.translation.width
+                if abs(drag) < threshold && abs(x) >= threshold { impact.impactOccurred() }
+                drag = x
+            }
+            .onEnded { value in
+                let x = value.translation.width
+                let projected = value.predictedEndTranslation.width
+                let flick = abs(x) > 42 && abs(projected) > threshold * 1.5 && x * projected > 0
+                guard abs(x) > abs(value.translation.height), abs(x) >= threshold || flick else {
+                    resetDrag()
+                    return
+                }
+                decide(x < 0 ? .delete : .keep, input: x < 0 ? "swipe-left" : "swipe-right")
+            }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 12) {
+            action("Delete", icon: "trash.fill", color: Palette.purple, decision: .delete)
+            if let asset = library.currentSwipeAsset {
+                let saved = library.isBookmarked(asset)
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    library.toggleBookmark(asset)
+                } label: {
+                    Image(systemName: saved ? "bookmark.fill" : "bookmark")
+                        .font(.title3.bold()).foregroundStyle(saved ? .black : Palette.peach)
+                        .frame(width: 52, height: 52)
+                        .background(saved ? Palette.peach : Palette.peach.opacity(0.14), in: Circle())
+                        .scaleEffect(saved && !reduced ? 1.08 : 1)
+                        .animation(.spring(response: 0.3, dampingFraction: 0.55), value: saved)
+                }.accessibilityLabel(saved ? "Remove bookmark" : "Bookmark")
+            }
+            action("Keep", icon: "heart.fill", color: Palette.mint, decision: .keep)
+        }.disabled(tracking).padding(.vertical, 4)
+    }
+
+    private func action(_ title: String, icon: String, color: Color, decision: PhotoDecision) -> some View {
+        Button { decide(decision, input: "button-" + decision.rawValue) } label: {
+            Label(title, systemImage: icon).font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+                .foregroundStyle(.black).frame(maxWidth: .infinity, minHeight: 54)
+                .background(color, in: Capsule())
+        }
+        .disabled(decision == .delete && !loaded)
+        .opacity(decision == .delete && !loaded ? 0.4 : 1)
+        .accessibilityHint(decision == .delete ? "Adds to the review queue" : "Keep this photo")
+    }
+
+    private func resetDrag() {
+        withAnimation(reduced ? .easeOut(duration: 0.1) : .spring(response: 0.34, dampingFraction: 0.78)) { drag = 0 }
+    }
+
     private func decide(_ decision: PhotoDecision, input: String) {
-        withAnimation(.easeInOut(duration: 0.18)) { dragOffset = .zero; library.decideCurrent(decision, input: input) }
+        guard !departing, let asset = library.currentSwipeAsset, loaded || decision == .keep else { return }
+        if abs(drag) < threshold { impact.impactOccurred() }
+        withAnimation(.easeOut(duration: reduced ? 0.12 : 0.21)) {
+            departing = true
+            drag = (decision == .keep ? 1 : -1) * (width * 1.5 + 100)
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: reduced ? 120_000_000 : 210_000_000)
+            guard library.activeMonth?.id == month.id, library.currentSwipeAsset?.localIdentifier == asset.localIdentifier else { return }
+            ready.remove(asset.localIdentifier)
+            library.decideCurrent(decision, input: input)
+            drag = 0
+            departing = false
+            impact.prepare()
+        }
     }
 }
 
@@ -326,10 +449,12 @@ struct ReviewQueueView: View {
                 Spacer()
                 Text(month.title.uppercased()).font(.caption.weight(.bold)).lineLimit(1).foregroundStyle(.white.opacity(0.75))
                 Spacer()
-                Text("REVIEW").font(.caption.weight(.bold)).tracking(1.5).foregroundStyle(.white.opacity(0.55))
+                Button { library.undoLastDecision() } label: {
+                    Label("Undo", systemImage: "arrow.uturn.backward").frame(minHeight: 44)
+                }.disabled(!library.canUndo)
             }
             .foregroundStyle(.white).padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 12)
-            if library.currentDeletionAssets.isEmpty {
+            if library.swipeQueue.isEmpty {
                 Spacer()
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 56)).foregroundStyle(Palette.mint)
                 Text(month.displayName == "Random 40" ? "Selection complete" : "Month complete").font(.system(size: 28, weight: .bold, design: .rounded)).padding(.top, 16)
@@ -343,7 +468,7 @@ struct ReviewQueueView: View {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 3), spacing: 5) {
                         ForEach(library.currentDeletionAssets, id: \.localIdentifier) { asset in
-                            Button { library.removeFromQueue(asset) } label: {
+                            Button { withAnimation(.easeOut(duration: 0.22)) { library.removeFromQueue(asset) } } label: {
                                 ZStack(alignment: .bottomTrailing) {
                                     AssetThumbnail(asset: asset, cornerRadius: 3)
                                     Image(systemName: "trash.fill").font(.caption2).padding(7).background(Palette.purple, in: Circle()).foregroundStyle(.white).padding(5)
@@ -355,7 +480,7 @@ struct ReviewQueueView: View {
                 }
                 Spacer(minLength: 6)
                 Button { showDeleteConfirmation = true } label: {
-                    Text("Delete \(library.currentDeletionAssets.count) Photos")
+                    Text("Delete \(library.swipeQueue.count) Photos")
                         .font(.system(size: 18, weight: .black, design: .rounded)).foregroundStyle(.white)
                         .frame(maxWidth: .infinity).padding(.vertical, 17).background(Palette.purple, in: Capsule())
                 }

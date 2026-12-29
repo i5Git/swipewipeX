@@ -74,14 +74,22 @@ final class DiagnosticLog: ObservableObject {
         return (header + lines).joined(separator: "\n")
     }
 
+    private var pendingSave: Task<Void, Never>?
+
     func clear() {
+        pendingSave?.cancel()
         records.removeAll()
         defaults.removeObject(forKey: Self.recordsKey)
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        defaults.set(data, forKey: Self.recordsKey)
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, let self,
+                  let data = try? JSONEncoder().encode(self.records) else { return }
+            self.defaults.set(data, forKey: Self.recordsKey)
+        }
     }
 }
 

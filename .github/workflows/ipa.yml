@@ -1,0 +1,31 @@
+name: Build iOS IPA
+on:
+  push:
+    branches: [main, feature/fluid-swipe]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build unsigned device app
+        run: bash build-ipa.sh
+      - name: Check IPA contents
+        run: |
+          unzip -tq SwipewipeCleanup.ipa
+          unzip -q SwipewipeCleanup.ipa -d "$RUNNER_TEMP/verify"
+          app="$RUNNER_TEMP/verify/Payload/SwipewipeCleanup.app"
+          plutil -lint "$app/Info.plist"
+          test -x "$app/SwipewipeCleanup"
+          lipo "$app/SwipewipeCleanup" -verify_arch arm64
+          shasum -a 256 SwipewipeCleanup.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Swipewipe-iOS-unsigned
+          path: SwipewipeCleanup.ipa
+          if-no-files-found: error

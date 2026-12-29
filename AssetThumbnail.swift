@@ -7,9 +7,12 @@ struct AssetThumbnail: View {
     var contentMode: PHImageContentMode = .aspectFill
     var cornerRadius: CGFloat = 12
     var diagnosticContext: String? = nil
+    @Environment(\.displayScale) private var scale
+    let onReady: (() -> Void)?
     @StateObject private var loader: AssetImageLoader
 
-    init(asset: PHAsset, contentMode: PHImageContentMode = .aspectFill, cornerRadius: CGFloat = 12, diagnosticContext: String? = nil) {
+    init(asset: PHAsset, contentMode: PHImageContentMode = .aspectFill, cornerRadius: CGFloat = 12, diagnosticContext: String? = nil, onReady: (() -> Void)? = nil) {
+        self.onReady = onReady
         self.asset = asset
         self.contentMode = contentMode
         self.cornerRadius = cornerRadius
@@ -19,24 +22,34 @@ struct AssetThumbnail: View {
 
     var body: some View {
         GeometryReader { proxy in
-            Group {
-                if let image = loader.image {
+            let size = CGSize(width: min(2400, ceil(proxy.size.width * scale)),
+                              height: min(2400, ceil(proxy.size.height * scale)))
+            ZStack {
+                Color.white.opacity(0.045)
+                if let image = loader.image, loader.loadedAssetID == asset.localIdentifier {
                     Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: contentMode == .aspectFit ? .fit : .fill)
+                        .onAppear { onReady?() }
+                } else if loader.failed {
+                    Image(systemName: "icloud.slash").foregroundStyle(.secondary)
                 } else {
-                    Rectangle().fill(Color.white.opacity(0.08))
-                        .overlay { Image(systemName: "photo").foregroundStyle(.white.opacity(0.3)) }
+                    ProgressView().tint(.secondary)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .onAppear { load(size) }
+            .onChange(of: size) { load($0) }
+            .onChange(of: asset.localIdentifier) { _ in load(size) }
+            .onDisappear { loader.cancel() }
         }
-        .onAppear { loader.load(asset: asset, size: CGSize(width: 900, height: 1200), context: diagnosticContext) }
-        .onChange(of: asset.localIdentifier) { _ in
-            loader.load(asset: asset, size: CGSize(width: 900, height: 1200), context: diagnosticContext)
-        }
+    }
+
+    private func load(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        loader.load(asset: asset, size: size, mode: contentMode, context: diagnosticContext)
     }
 }
 
@@ -44,18 +57,29 @@ struct AssetThumbnail: View {
 final class AssetImageLoader: ObservableObject {
     @Published var image: UIImage?
     private var requestID: PHImageRequestID = PHInvalidImageRequestID
-    private var loadedAssetID: String?
+    @Published var failed = false
+    private(set) var loadedAssetID: String?
+    private var loadedSize: CGSize = .zero
+    private var generation = 0
+
+    func cancel() {
+        generation += 1
+        if requestID != PHInvalidImageRequestID { PHImageManager.default().cancelImageRequest(requestID) }
+        requestID = PHInvalidImageRequestID
+        loadedSize = .zero
+    }
+
     private let loaderTag = UUID().uuidString
 
-    func load(asset: PHAsset, size: CGSize, context: String? = nil) {
+    func load(asset: PHAsset, size: CGSize, mode: PHImageContentMode, context: String? = nil) {
         let assetID = asset.localIdentifier
-        guard loadedAssetID != assetID else { return }
-
-        if requestID != PHInvalidImageRequestID {
-            PHImageManager.default().cancelImageRequest(requestID)
-        }
+        guard loadedAssetID != assetID || loadedSize != size else { return }
+        cancel()
+        let token = generation
+        if loadedAssetID != assetID { image = nil }
+        failed = false
         loadedAssetID = assetID
-        image = nil
+        loadedSize = size
         if let context {
             DiagnosticLog.shared.record("thumbnail.request", details: [
                 "asset": DiagnosticLog.shared.assetTag(for: assetID),
@@ -68,13 +92,13 @@ final class AssetImageLoader: ObservableObject {
         options.deliveryMode = .opportunistic
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
-        requestID = PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFit, options: options) { [weak self] image, info in
+        requestID = PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: mode, options: options) { [weak self] image, info in
             let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
             let wasCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
             let hadError = info?[PHImageErrorKey] != nil
             Task { @MainActor in
                 guard let self else { return }
-                let isCurrent = self.loadedAssetID == assetID
+                let isCurrent = self.loadedAssetID == assetID && self.generation == token
                 if context != nil {
                     DiagnosticLog.shared.record("thumbnail.callback", details: [
                         "asset": DiagnosticLog.shared.assetTag(for: assetID),
@@ -87,7 +111,11 @@ final class AssetImageLoader: ObservableObject {
                         "loader": String(self.loaderTag.prefix(8))
                     ])
                 }
-                guard isCurrent, !wasCancelled, !hadError, let image else { return }
+                guard isCurrent, !wasCancelled else { return }
+                guard let image else {
+                    self.failed = hadError || !isDegraded
+                    return
+                }
                 self.image = image
             }
         }

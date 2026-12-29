@@ -80,24 +80,18 @@ final class PhotoLibraryStore: ObservableObject {
 
     var currentMonthProgress: (done: Int, total: Int) {
         guard let activeMonth else { return (0, 0) }
-        let done = activeMonth.assets.filter { decisions[activeMonth.id]?[$0.localIdentifier] != nil }.count
-        return (done, activeMonth.assets.count)
+        return (activeMonth.assets.count - swipeAssets.count + swipeIndex, activeMonth.assets.count)
     }
+
+    var canUndo: Bool { !undoStack.isEmpty }
+    @Published private(set) var onThisDayAssets: [PHAsset] = []
+    private var assetsByID: [String: PHAsset] = [:]
+    private var reviewedCounts: [String: Int] = [:]
+    private var reloadPending = false
+    private let saveQueue = DispatchQueue(label: "app.swipewipe.decisions", qos: .utility)
 
     var bookmarkedAssets: [PHAsset] {
-        let byID = Dictionary(allAssets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
-        return bookmarkedIDs.compactMap { byID[$0] }.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
-    }
-
-    var onThisDayAssets: [PHAsset] {
-        let calendar = Calendar.current
-        let today = Date()
-        return allAssets.filter { asset in
-            guard let date = asset.creationDate else { return false }
-            let a = calendar.dateComponents([.month, .day], from: date)
-            let b = calendar.dateComponents([.month, .day], from: today)
-            return a.month == b.month && a.day == b.day
-        }.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        bookmarkedIDs.compactMap { assetsByID[$0] }.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
     }
 
     func requestAccess() {
@@ -119,30 +113,74 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     func loadLibrary() {
-        guard !isLoading else { return }
+        guard !isLoading else { reloadPending = true; return }
         isLoading = true
+        let snapshot = decisions
+        Task {
+            let index = await Task.detached(priority: .userInitiated) {
+                Self.indexLibrary(decisions: snapshot)
+            }.value
+            isLoading = false
+            if reloadPending {
+                reloadPending = false
+                loadLibrary()
+                return
+            }
+            guard authorizationStatus == .authorized || authorizationStatus == .limited else { return }
+            apply(index)
+        }
+    }
+
+    private struct LibraryIndex {
+        var photos: [PHAsset] = []
+        var byID: [String: PHAsset] = [:]
+        var memories: [PHAsset] = []
+        var months: [PhotoMonth] = []
+        var reviewed: [String: Int] = [:]
+        var complete: Set<String> = []
+    }
+
+    nonisolated private static func indexLibrary(decisions: [String: [String: PhotoDecision]]) -> LibraryIndex {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         let result = PHAsset.fetchAssets(with: options)
-        var fetched: [PHAsset] = []
-        result.enumerateObjects { asset, _, _ in fetched.append(asset) }
-
         let calendar = Calendar.current
-        let groups = Dictionary(grouping: fetched) { asset -> String in
-            guard let date = asset.creationDate else { return "undated" }
-            let c = calendar.dateComponents([.year, .month], from: date)
-            return String(format: "%04d-%02d", c.year ?? 0, c.month ?? 0)
+        let today = calendar.dateComponents([.month, .day], from: Date())
+        var index = LibraryIndex()
+        var groups: [String: [PHAsset]] = [:]
+        result.enumerateObjects { asset, _, _ in
+            index.photos.append(asset)
+            index.byID[asset.localIdentifier] = asset
+            guard let date = asset.creationDate else { return }
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            if parts.month == today.month && parts.day == today.day { index.memories.append(asset) }
+            let key = String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+            groups[key, default: []].append(asset)
+            if decisions[key]?[asset.localIdentifier] != nil { index.reviewed[key, default: 0] += 1 }
         }
-        let newMonths = groups.compactMap { key, assets -> PhotoMonth? in
-            guard let firstDate = assets.compactMap(\.creationDate).first else { return nil }
-            return PhotoMonth(id: key, date: firstDate, assets: assets)
-        }.sorted { $0.date > $1.date }
+        index.memories.reverse()
+        for (key, photos) in groups {
+            guard let date = photos.first?.creationDate else { continue }
+            index.months.append(PhotoMonth(id: key, date: date, assets: photos))
+            if index.reviewed[key] == photos.count && photos.allSatisfy({ decisions[key]?[$0.localIdentifier] == .keep }) {
+                index.complete.insert(key)
+            }
+        }
+        index.months.sort { $0.date > $1.date }
+        return index
+    }
 
+    private func apply(_ index: LibraryIndex) {
+        let fetched = index.photos
+        let newMonths = index.months
+        assetsByID = index.byID
+        onThisDayAssets = index.memories
+        reviewedCounts = index.reviewed
+        completedMonthIDs = index.complete
         allAssets = fetched
         months = newMonths
-        isLoading = false
-        reconcileCompletedMonths()
+        defaults.set(Array(completedMonthIDs), forKey: completedMonthsKey)
         DiagnosticLog.shared.record("library.loaded", details: [
             "photos": String(fetched.count),
             "months": String(newMonths.count),
@@ -151,12 +189,13 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     func progress(for month: PhotoMonth) -> (done: Int, total: Int) {
-        let done = month.assets.filter { decisions[month.id]?[$0.localIdentifier] != nil }.count
-        return (done, month.assets.count)
+        return (reviewedCounts[month.id, default: 0], month.assets.count)
     }
 
     func begin(_ month: PhotoMonth) {
+        guard !isLoading, activeMonth == nil else { return }
         if completedMonthIDs.contains(month.id) {
+            reviewedCounts[month.id] = 0
             decisions[month.id] = [:]
             completedMonthIDs.remove(month.id)
             persistDecisions()
@@ -183,8 +222,12 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     func beginRandomForty() {
-        guard !allAssets.isEmpty else { return }
-        let selection = Array(allAssets.shuffled().prefix(40))
+        guard !isLoading, activeMonth == nil, !allAssets.isEmpty else { return }
+        var indices = Set<Int>()
+        while indices.count < min(40, allAssets.count) {
+            indices.insert(Int.random(in: allAssets.indices))
+        }
+        let selection = indices.shuffled().map { allAssets[$0] }
         let randomMonth = PhotoMonth(id: "random-40", date: Date(), assets: selection, displayName: "Random 40")
         decisions[randomMonth.id] = [:]
         completedMonthIDs.remove(randomMonth.id)
@@ -321,13 +364,16 @@ final class PhotoLibraryStore: ObservableObject {
                     self.defaults.set(self.deletedCount, forKey: self.deletedCountKey)
                     self.defaults.set(Int(self.savedBytes), forKey: self.savedBytesKey)
                     let monthID = self.activeMonth?.id
-                    let remainingAssets = (self.activeMonth?.assets ?? []).filter { !ids.contains($0.localIdentifier) }
+                    let deleted = Set(ids)
+                    self.bookmarkedIDs.subtract(deleted)
+                    self.defaults.set(Array(self.bookmarkedIDs), forKey: self.bookmarksKey)
+                    let remainingAssets = (self.activeMonth?.assets ?? []).filter { !deleted.contains($0.localIdentifier) }
                     if let monthID {
                         for id in ids { self.decisions[monthID]?.removeValue(forKey: id) }
                         let allRemainingKept = !remainingAssets.isEmpty && remainingAssets.allSatisfy {
                             self.decisions[monthID]?[$0.localIdentifier] == .keep
                         }
-                        if allRemainingKept { self.markMonthComplete(monthID) }
+                        if allRemainingKept && self.activeMonth?.displayName == nil { self.markMonthComplete(monthID) }
                     }
                     self.persistDecisions()
                     self.lastResult = CleanupResult(count: ids.count, bytes: bytes, monthTitle: self.activeMonth?.title ?? "your library")
@@ -382,19 +428,15 @@ final class PhotoLibraryStore: ObservableObject {
 
     private func updateCompletionIfNeeded() {
         guard let month = activeMonth else { return }
+        guard month.displayName == nil else { return }
         let progress = currentMonthProgress
+        reviewedCounts[month.id] = progress.done
         if progress.total > 0 && progress.done == progress.total && swipeQueue.isEmpty {
             markMonthComplete(month.id)
-        } else {
+        } else if completedMonthIDs.contains(month.id) {
             completedMonthIDs.remove(month.id)
             defaults.set(Array(completedMonthIDs), forKey: completedMonthsKey)
         }
-    }
-
-    private func reconcileCompletedMonths() {
-        let validKeys = Set(months.map(\.id))
-        completedMonthIDs.formIntersection(validKeys)
-        defaults.set(Array(completedMonthIDs), forKey: completedMonthsKey)
     }
 
     private func markMonthComplete(_ id: String) {
@@ -403,8 +445,10 @@ final class PhotoLibraryStore: ObservableObject {
     }
 
     private func persistDecisions() {
-        if let data = try? JSONEncoder().encode(decisions) {
-            defaults.set(data, forKey: decisionsKey)
+        saveQueue.async { [decisions, decisionsKey] in
+            if let data = try? JSONEncoder().encode(decisions) {
+                UserDefaults.standard.set(data, forKey: decisionsKey)
+            }
         }
     }
 }
